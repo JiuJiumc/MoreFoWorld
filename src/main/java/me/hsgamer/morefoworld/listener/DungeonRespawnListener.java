@@ -6,7 +6,6 @@ import com.mojang.serialization.JsonOps;
 import io.github.projectunified.minelib.plugin.base.BasePlugin;
 import io.github.projectunified.minelib.plugin.listener.ListenerComponent;
 import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
-import me.earthme.luminol.api.entity.player.PostPlayerRespawnEvent;
 import net.minecraft.server.level.ServerPlayer;
 import net.playavalon.mythicdungeons.MythicDungeons;
 import net.playavalon.mythicdungeons.api.parents.instances.InstancePlayable;
@@ -113,17 +112,29 @@ public final class DungeonRespawnListener implements ListenerComponent {
         Request request = new Request(RespawnListener.Target.of(target),
                 instance.getInstanceWorld().getUID(), exhausted, player.getUniqueId());
         pending.put(player.getUniqueId(), request);
+        // Some Folia builds expose no post-respawn event. Follow the same player across regions.
+        ScheduledTask watcher = player.getScheduler().runAtFixedRate(plugin, task -> {
+            if (!active || pending.get(request.playerId) != request || !player.isOnline()) {
+                task.cancel();
+                pending.remove(request.playerId, request);
+                return;
+            }
+            if (player.isDead() || player.getHealth() <= 0) return;
+            task.cancel();
+            completeRespawn(player, request);
+        }, () -> pending.remove(request.playerId, request), 1L, 2L);
+        if (watcher == null) {
+            pending.remove(request.playerId, request);
+            restore(player);
+            return;
+        }
+        request.attach(watcher);
         if (debug) plugin.getLogger().info("地牢重生已记录：" + player.getName() + " -> "
                 + target.getWorld().getKey() + " " + target.getX() + "," + target.getY() + "," + target.getZ()
                 + (exhausted ? "（生命耗尽，返回入本前位置）" : "（副本检查点）"));
     }
 
-    @EventHandler(priority = EventPriority.LOWEST)
-    public void onPostRespawn(PostPlayerRespawnEvent event) {
-        if (!active) return;
-        Player player = event.getPlayer();
-        Request request = pending.get(player.getUniqueId());
-        if (request == null) return;
+    private void completeRespawn(Player player, Request request) {
         // Native respawn has consumed the temporary configuration; restore the full
         // original bed/anchor/forced flag now, before subsequent plugin callbacks.
         restore(player);
@@ -131,7 +142,7 @@ public final class DungeonRespawnListener implements ListenerComponent {
         if (mythic != null && mythic.getInstance() instanceof InstancePlayable instance
                 && instance.getInstanceWorld().getUID().equals(request.instanceWorld)
                 && mythic.isDead()) {
-            // Forward the actual Shiroha event to MD's public Folia completion handler.
+            // Notify MD once the player is alive on its owning region.
             // It owns lives/spectator/exit state; do not recreate that business here.
             new PlayListener(instance).handleFoliaPostRespawn(player);
         }
